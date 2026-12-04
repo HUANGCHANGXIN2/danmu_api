@@ -8,6 +8,7 @@ import AIClient from './utils/ai-util.js';
 import { getBangumi, getComment, getCommentByUrl, getSegmentComment, matchAnime, searchAnime, searchEpisodes } from "./apis/dandan-api.js";
 import { handleFavoriteAdd, handleFavoriteList, handleFavoriteRefresh, handleFavoriteRemove, handleFavoriteSchedule } from "./apis/favorite-api.js";
 import { getFongmiDanmaku } from "./apis/clients/fongmi-api.js";
+import { getTvboxDanmaku } from "./apis/tvbox-dm-api.js";
 import { handleConfig, handleUI, handleLogs, handleClearLogs, handleDeploy, handleClearCache, handleReqRecords, handleInterfaceDetail, handleCacheAnimes, handleRemoteMappingRefresh, handleRemoteAutoMatchMappingRefresh } from "./apis/system-api.js";
 import { handleForwardTrace } from "./apis/forward-trace-api.js";
 import { handleSetEnv, handleAddEnv, handleDelEnv, handleAiVerify, handleDandanplayVerify } from "./apis/env-api.js";
@@ -475,6 +476,11 @@ async function handleRequest(req, env, deployPlatform, clientIp) {
   // GET|POST /、/danmaku 或 /api/v2/fongmi/danmaku
   if (isFongmiDanmakuRequest(path, method, url)) {
     return getFongmiDanmaku(url, req);
+  }
+
+  // GET /api/v2/dm?title=&year=&ep= - TVBox 弹幕直出（剧名+年份+集序 → 弹幕 JSON）
+  if (path === "/api/v2/dm" && method === "GET") {
+    return getTvboxDanmaku(url, req, clientIp, isRateLimited);
   }
 
   // GET /api/v2/match

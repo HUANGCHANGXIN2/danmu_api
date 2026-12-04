@@ -60,6 +60,7 @@ LogVar 弹幕 API 服务器
   - `POST /api/v2/segmentcomment?format=json`：通过comment接口返回体中的Segment类JSON数据获取单独一个分片的弹幕数据。
   - `GET|POST /api/v2/fongmi/danmaku?name={name}&episode={episode}`：FengMi影视api。
   - `GET|POST /danmaku`：兼容FengMi影视弹幕短地址（含 `/danmaku/api/v2/fongmi/danmaku` 兼容形式）；在FengMi自定义弹幕API中直接填写部署根地址（如 `http://192.168.1.7:9321`）也可使用，兼容地址末尾带 `/danmaku` 或 `/danmaku/` 的写法。
+  - `GET /api/v2/dm?title={剧名}&year={年份}&ep={集序}[&season={季}]`（短地址 `/dm`）：TVBox 弹幕直出。同一请求内完成 match → comment，直接返回 `{count, comments}`，适合 TVBox JS 规则 `play()` 返回的 danmaku 地址；标题中的「第X季」/`S2` 会自动识别为季号。有弹幕时响应 `Cache-Control: public, max-age=1800`，空结果 `no-store`。可选环境变量 `DM_FALLBACK_URL`（如 `https://备用实例/<TOKEN>`）在本实例取不到弹幕时转发到备用实例，`DM_FALLBACK_TIMEOUT` 为兜底超时毫秒（默认 25000）；兜底请求带 `X-DM-Fallback` 头防止循环。
   - `GET /api/logs`：获取最近的日志（最多 500 行，格式为 `[时间戳] 级别: 消息`）。
   - `GET /api/cache/animes`：获取最近的 animes 缓存（系统管理接口，需 `ADMIN_TOKEN`）。
   - `POST /api/v2/favorite/add`：新增收藏。手动匹配测试使用 `{ "keyword": "火影忍者" }` 保存搜索关键词及整组搜索结果；同时兼容 `{ "fileName": "火影忍者 S01E01" }`。
