@@ -5,3 +5,7 @@ keep_vars = true
 compatibility_flags = ["nodejs_compat"]
 
 [previews]
+
+[[kv_namespaces]]
+binding = "DANMU_KV"
+id = "d3f7e4733f38412786ce12f48d800ea8"
