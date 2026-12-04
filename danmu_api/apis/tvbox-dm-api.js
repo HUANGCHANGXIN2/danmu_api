@@ -78,7 +78,7 @@ export async function getTvboxDanmaku(url, req, clientIp, isRateLimited) {
   if (url.searchParams.get('debug') === '1') {
     const dbg = { stages: [] };
     const res = await getLocalDanmaku(url, clientIp, isRateLimited, dbg);
-    return dmResponse({ count: res?.count ?? 0, comments: [], debug: dbg });
+    return new Response(JSON.stringify({ count: res?.count ?? 0, comments: [], debug: dbg }), { headers: { 'Content-Type': 'application/json' } });
   }
   let res = await getLocalDanmaku(url, clientIp, isRateLimited);
   if (!res) {
