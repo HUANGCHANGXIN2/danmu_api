@@ -12,6 +12,7 @@ id = "d3f7e4733f38412786ce12f48d800ea8"
 
 [vars]
 RATE_LIMIT_MAX_REQUESTS = "0"
+SOURCE_ORDER = "douban,360,renren,hanjutv,dandan,bilibili"
 
 [[services]]
 binding = "SELF"

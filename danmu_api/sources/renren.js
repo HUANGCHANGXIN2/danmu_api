@@ -302,7 +302,7 @@ export default class RenrenSource extends BaseSource {
   buildSignedHeaders({ method, url, params = {}, deviceId, token }) {
     const ClientProfile = {
       client_type: "web_pc",
-      client_version: "1.0.0",
+      client_version: "3.0.0",
       user_agent: "Mozilla/5.0",
       origin: "https://rrsp.com.cn",
       referer: "https://rrsp.com.cn/",
