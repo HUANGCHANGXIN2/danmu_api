@@ -75,6 +75,11 @@ async function fetchFallback(url, req) {
  * @param {(ip: string) => boolean} isRateLimited 未命中弹幕缓存时的限流检查
  */
 export async function getTvboxDanmaku(url, req, clientIp, isRateLimited) {
+  if (url.searchParams.get('debug') === '1') {
+    const dbg = { stages: [] };
+    const res = await getLocalDanmaku(url, clientIp, isRateLimited, dbg);
+    return dmResponse({ count: res?.count ?? 0, comments: [], debug: dbg });
+  }
   let res = await getLocalDanmaku(url, clientIp, isRateLimited);
   if (!res) {
     // 冷节点上聚合搜索偶发失败/超时，内部重试一次（第二次多命中已热缓存）
@@ -84,7 +89,7 @@ export async function getTvboxDanmaku(url, req, clientIp, isRateLimited) {
   return dmResponse(await fetchFallback(url, req));
 }
 
-async function getLocalDanmaku(url, clientIp, isRateLimited) {
+async function getLocalDanmaku(url, clientIp, isRateLimited, dbg) {
   const rawTitle = url.searchParams.get('title') || url.searchParams.get('name') || '';
   if (!rawTitle.trim()) return null;
   const year = url.searchParams.get('year') || '';
@@ -106,8 +111,10 @@ async function getLocalDanmaku(url, clientIp, isRateLimited) {
         body: JSON.stringify({ fileName }),
         signal: AbortSignal.timeout(60000),
       });
+      dbg?.stages.push({ selfMatchStatus: selfRes.status });
       if (selfRes.ok) matchData = await selfRes.json();
     } catch (e) {
+      dbg?.stages.push({ selfMatchError: String(e && e.message) });
       log('warn', `[system] [tvbox-dm] self match failed, fallback in-process: ${e && e.message}`);
     }
     if (!matchData) {
@@ -121,6 +128,7 @@ async function getLocalDanmaku(url, clientIp, isRateLimited) {
     }
     const hits = matchData && matchData.isMatched && Array.isArray(matchData.matches)
       ? matchData.matches.filter(m => m && m.episodeId != null).slice(0, 3) : [];
+    dbg?.stages.push({ fileName, isMatched: matchData?.isMatched, hits: hits.map(h => ({ t: h.animeTitle, id: h.episodeId })) });
     if (!hits.length) {
       log('info', `[system] [tvbox-dm] no match for ${fileName}`);
       return null;
@@ -145,6 +153,7 @@ async function getLocalDanmaku(url, clientIp, isRateLimited) {
         const commentRes = await getComment(`/api/v2/comment/${hit.episodeId}`, 'json', false, clientIp);
         data = await commentRes.json();
       }
+      dbg?.stages.push({ hit: hit.animeTitle, id: hit.episodeId, count: data?.count ?? 0 });
       log('info', `[system] [tvbox-dm] ${fileName} -> ${hit.animeTitle} / ${hit.episodeTitle}: ${data?.count ?? 0}`);
       if (data && Array.isArray(data.comments) && data.comments.length) return data;
     }
