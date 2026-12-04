@@ -94,13 +94,31 @@ async function getLocalDanmaku(url, clientIp, isRateLimited) {
   const fileName = buildMatchFileName(split.title, year, season, ep);
 
   try {
-    const matchReq = new Request(new URL('/api/v2/match', url).toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileName }),
-    });
-    const matchRes = await matchAnime(url, matchReq, clientIp);
-    const matchData = await matchRes.json();
+    // Workers 免费计划单请求子请求上限有限，match 聚合搜索与 comment 合并抓取
+    // 同处一个请求内会互相挤占额度导致后段抓取全失败。改为经 HTTP 自调用
+    // match/comment 接口，使两段各占一个独立请求的额度，并顺带命中边缘缓存。
+    const apiBase = url.origin + url.pathname.replace(/\/(?:api\/v2\/)?dm\/?$/, '');
+    let matchData = null;
+    try {
+      const selfRes = await fetch(apiBase + '/api/v2/match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName }),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (selfRes.ok) matchData = await selfRes.json();
+    } catch (e) {
+      log('warn', `[system] [tvbox-dm] self match failed, fallback in-process: ${e && e.message}`);
+    }
+    if (!matchData) {
+      const matchReq = new Request(new URL('/api/v2/match', url).toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName }),
+      });
+      const matchRes = await matchAnime(url, matchReq, clientIp);
+      matchData = await matchRes.json();
+    }
     const hits = matchData && matchData.isMatched && Array.isArray(matchData.matches)
       ? matchData.matches.filter(m => m && m.episodeId != null).slice(0, 3) : [];
     if (!hits.length) {
@@ -114,8 +132,19 @@ async function getLocalDanmaku(url, clientIp, isRateLimited) {
       const cached = videoUrl ? getCommentCache(videoUrl) !== null : false;
       if (!cached && isRateLimited && isRateLimited(clientIp)) return null;
 
-      const commentRes = await getComment(`/api/v2/comment/${hit.episodeId}`, 'json', false, clientIp);
-      const data = await commentRes.json();
+      let data = null;
+      try {
+        const selfRes = await fetch(`${apiBase}/api/v2/comment/${hit.episodeId}?format=json`, {
+          signal: AbortSignal.timeout(60000),
+        });
+        if (selfRes.ok) data = await selfRes.json();
+      } catch (e) {
+        log('warn', `[system] [tvbox-dm] self comment failed, fallback in-process: ${e && e.message}`);
+      }
+      if (!data || !Array.isArray(data.comments) || !data.comments.length) {
+        const commentRes = await getComment(`/api/v2/comment/${hit.episodeId}`, 'json', false, clientIp);
+        data = await commentRes.json();
+      }
       log('info', `[system] [tvbox-dm] ${fileName} -> ${hit.animeTitle} / ${hit.episodeTitle}: ${data?.count ?? 0}`);
       if (data && Array.isArray(data.comments) && data.comments.length) return data;
     }
