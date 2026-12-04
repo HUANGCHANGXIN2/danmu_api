@@ -75,7 +75,11 @@ async function fetchFallback(url, req) {
  * @param {(ip: string) => boolean} isRateLimited 未命中弹幕缓存时的限流检查
  */
 export async function getTvboxDanmaku(url, req, clientIp, isRateLimited) {
-  const res = await getLocalDanmaku(url, clientIp, isRateLimited);
+  let res = await getLocalDanmaku(url, clientIp, isRateLimited);
+  if (!res) {
+    // 冷节点上聚合搜索偶发失败/超时，内部重试一次（第二次多命中已热缓存）
+    res = await getLocalDanmaku(url, clientIp, isRateLimited);
+  }
   if (res) return dmResponse(res);
   return dmResponse(await fetchFallback(url, req));
 }
