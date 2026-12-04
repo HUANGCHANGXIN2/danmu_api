@@ -1071,6 +1071,37 @@ export default {
     // 供边缘持久化层注册 waitUntil 与读取 KV 绑定
     try { Globals._edgeCtx = ctx; Globals._edgeEnv = env; } catch {}
 
+    // 稀饭播放接口中转：直连 IP 易命中站方按 IP 限频（429），经 CF 出口转发换一个限频桶。
+    // 仅转发固定目标与固定请求体字段，不做通用代理。
+    if (new URL(request.url).pathname.endsWith("/relay/xifan-playback") && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const episodeId = Number(body.episode_id);
+        const sourceId = body.source_id !== undefined ? Number(body.source_id) : undefined;
+        if (!Number.isSafeInteger(episodeId) || episodeId <= 0) {
+          return new Response(JSON.stringify({ ok: false, error: "bad_request" }), { status: 400, headers: { "Content-Type": "application/json" } });
+        }
+        const payload = { action: "fallback", episode_id: episodeId };
+        if (Number.isSafeInteger(sourceId) && sourceId > 0) payload.source_id = sourceId;
+        const upstream = await fetch("https://api.xifanacg.com/functions/v1/issue-web-playback", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Referer": "https://next.xifanacg.com/",
+            "Origin": "https://next.xifanacg.com",
+            "apikey": "sb_publishable_OBIVAWACIX6lPXrO98_z24_HcsmalkA",
+            "Authorization": "Bearer sb_publishable_OBIVAWACIX6lPXrO98_z24_HcsmalkA",
+          },
+          body: JSON.stringify(payload),
+        });
+        const text = await upstream.text();
+        return new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json" } });
+      } catch (e) {
+        return new Response(JSON.stringify({ ok: false, error: "relay_failed" }), { status: 502, headers: { "Content-Type": "application/json" } });
+      }
+    }
+
     const response = await edgeCachedFetch(request, ctx, () =>
       handleRequestWithTrace(request, env, detectDeployPlatform(env), clientIp, ctx));
     // 边缘运行时在响应返回后延长生命周期，容纳可能在途的 Bangumi Data 后台静默下载
