@@ -483,24 +483,9 @@ export async function persistDetailsToEdge(details) {
         const ids = [anime.animeId, anime.bangumiId]
             .filter(v => v !== undefined && v !== null && String(v) !== "");
         for (const id of ids) {
-            // 剧集详情进 KV（跨节点）+ Cache；KV 写入前比对链接指纹，避免重复写消耗免费额度
-            jobs.push((async () => {
-                const key = "/anime2/" + encodeURIComponent(String(id));
-                const kv = edgeKvStore();
-                if (kv) {
-                    try {
-                        const existing = await kv.get(key, "json");
-                        const fingerprint = simpleHash(anime.links.map(l => String(l.id) + ":" + String(l.url)).join("|"));
-                        if (existing && existing._linksHash === fingerprint) {
-                            await edgePutJson(key, anime, EDGE_CACHE_TTL_SECONDS, false);
-                            return;
-                        }
-                        await edgePutJson(key, { ...anime, _linksHash: fingerprint }, EDGE_CACHE_TTL_SECONDS, true);
-                        return;
-                    } catch {}
-                }
-                await edgePutJson(key, anime, EDGE_CACHE_TTL_SECONDS, false);
-            })());
+            // 搜索阶段只写 Cache（同节点）；KV 免费额度每日写次数有限，搜索批量写 KV 会烧穿额度，
+            // KV 只在 bangumi/comment 真正被请求时按需写入（见 persistAnimeToKv）
+            jobs.push(edgePutJson("/anime2/" + encodeURIComponent(String(id)), anime, EDGE_CACHE_TTL_SECONDS, false));
         }
         for (const link of anime.links) {
             if (link && link.id !== undefined && link.id !== null && link.url) {
@@ -512,6 +497,24 @@ export async function persistDetailsToEdge(details) {
             }
         }
     }
+    await edgeWaitUntil(Promise.allSettled(jobs));
+}
+
+export async function persistAnimeToKv(anime) {
+    if (!anime || !Array.isArray(anime.links) || anime.links.length === 0) return;
+    const kv = edgeKvStore();
+    if (!kv) return;
+    const ids = [anime.animeId, anime.bangumiId]
+        .filter(v => v !== undefined && v !== null && String(v) !== "");
+    const fingerprint = simpleHash(anime.links.map(l => String(l.id) + ":" + String(l.url)).join("|"));
+    const jobs = ids.map(async (id) => {
+        const key = "/anime2/" + encodeURIComponent(String(id));
+        try {
+            const existing = await kv.get(key, "json");
+            if (existing && existing._linksHash === fingerprint) return;
+            await kv.put(key, JSON.stringify({ ...anime, _linksHash: fingerprint }), { expirationTtl: 86400 });
+        } catch {}
+    });
     await edgeWaitUntil(Promise.allSettled(jobs));
 }
 

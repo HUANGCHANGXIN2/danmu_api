@@ -1069,17 +1069,6 @@ export default {
     // 供边缘持久化层注册 waitUntil 与读取 KV 绑定
     try { Globals._edgeCtx = ctx; Globals._edgeEnv = env; } catch {}
 
-    // 临时诊断：KV 绑定读写自检（验证后移除）
-    if (new URL(request.url).pathname.endsWith("/__kvtest")) {
-      const out = { hasKv: !!env.DANMU_KV, put: null, get: null, err: null };
-      try {
-        await env.DANMU_KV.put("__kvtest", JSON.stringify({ t: Date.now() }), { expirationTtl: 300 });
-        out.put = "ok";
-        out.get = await env.DANMU_KV.get("__kvtest", "json");
-      } catch (e) { out.err = String(e && e.message || e); }
-      return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
-    }
-
     const response = await edgeCachedFetch(request, ctx, () =>
       handleRequestWithTrace(request, env, detectDeployPlatform(env), clientIp, ctx));
     // 边缘运行时在响应返回后延长生命周期，容纳可能在途的 Bangumi Data 后台静默下载

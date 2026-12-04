@@ -8,7 +8,7 @@ import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-u
 import {
     setCommentCache, addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
     getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
-    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge, loadCommentFromEdge, edgePutJson
+    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge, loadCommentFromEdge, edgePutJson, persistAnimeToKv
 } from "../utils/cache-util.js";
 import { resolveFavoriteForSearchKeyword, resolveFileFavorite, fileFavoriteKey } from "../utils/favorite-util.js";
 import { formatDanmuResponse, convertToDanmakuJson } from "../utils/danmu-util.js";
@@ -3621,6 +3621,8 @@ export async function getBangumi(path, detailStore = null, source = null, prefer
     numbers = displaySeasonNumbers([anime], preference, null, detailStore).get(anime);
   }
   const bangumiData = buildBangumiData(anime, idParam, platform, numbers);
+  // 按需把该剧详情写进 KV（跨节点），供其他节点的 comment/bangumi 按 ID 命中
+  if (bangumiData.success !== false) void persistAnimeToKv(anime).catch(() => {});
   phase('详情·响应组装', {
     status: bangumiData.success === false ? 'empty' : 'ok',
     reason: bangumiData.success === false ? bangumiData.errorMessage : undefined,
@@ -4306,8 +4308,10 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     if (!Array.isArray(danmus)) danmus = [];
     if (danmus.length > 0) {
         setCommentCache(cacheKey, danmus);
-        // 同步持久化到边缘存储（KV 跨节点），供其他节点与 /dm 内部链路直接命中
+        // 同步持久化到边缘存储（KV 跨节点），供其他节点与 /dm 内部链路直接命中；
+        // 同时把 episodeId->URL 映射写进 KV，其他节点无需剧集详情即可按 ID 取弹幕
         void edgePutJson("/comment/" + encodeURIComponent(String(commentId)), { count: danmus.length, comments: danmus }, 86400, true).catch(() => {});
+        void edgePutJson("/ep/" + encodeURIComponent(String(commentId)), { url, title: "", animeTitle: animeTitle || "" }, 86400, true).catch(() => {});
     }
   }
 
