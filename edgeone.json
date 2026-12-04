@@ -10,5 +10,8 @@
       "source": "/*",
       "destination": "/node-functions/[[...path]].js"
     }
-  ]
+  ],
+  "nodeFunctionsConfig": {
+    "maxDuration": 120
+  }
 }
