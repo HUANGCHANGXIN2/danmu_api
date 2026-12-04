@@ -420,31 +420,27 @@ function edgeKvStore() {
     }
 }
 
-function edgeStoreAvailable() {
-    return Boolean(edgeKvStore() || edgeCacheStore());
-}
-
 // 把后台写入注册到当前请求的 waitUntil，避免响应返回后被运行时冻结丢弃
 export function edgeWaitUntil(promise) {
+    const p = Promise.resolve(promise).catch(() => {});
     try {
         const ctx = globals._edgeCtx;
-        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.resolve(promise).catch(() => {}));
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
     } catch {}
-    return promise;
+    return p;
 }
 
 function edgeCacheKey(path) {
     return new Request("https://danmu-edge-cache.local" + path);
 }
 
-export async function edgePutJson(path, value, ttlSeconds = EDGE_CACHE_TTL_SECONDS) {
+export async function edgePutJson(path, value, ttlSeconds = EDGE_CACHE_TTL_SECONDS, useKv = false) {
     if (value === undefined || value === null) return;
-    const kv = edgeKvStore();
-    if (kv) {
-        try {
-            await kv.put(path, JSON.stringify(value), { expirationTtl: Math.max(60, ttlSeconds) });
-            return;
-        } catch {}
+    if (useKv) {
+        const kv = edgeKvStore();
+        if (kv) {
+            try { await kv.put(path, JSON.stringify(value), { expirationTtl: Math.max(60, ttlSeconds) }); } catch {}
+        }
     }
     const store = edgeCacheStore();
     if (!store) return;
@@ -459,6 +455,13 @@ export async function edgePutJson(path, value, ttlSeconds = EDGE_CACHE_TTL_SECON
 }
 
 export async function edgeGetJson(path) {
+    const store = edgeCacheStore();
+    if (store) {
+        try {
+            const hit = await store.match(edgeCacheKey(path));
+            if (hit) return await hit.json();
+        } catch {}
+    }
     const kv = edgeKvStore();
     if (kv) {
         try {
@@ -466,28 +469,40 @@ export async function edgeGetJson(path) {
             if (hit !== null && hit !== undefined) return hit;
         } catch {}
     }
-    const store = edgeCacheStore();
-    if (!store) return null;
-    try {
-        const hit = await store.match(edgeCacheKey(path));
-        if (!hit) return null;
-        return await hit.json();
-    } catch {
-        return null;
-    }
+    return null;
 }
 
 export async function persistDetailsToEdge(details) {
-    if (!edgeStoreAvailable() || !Array.isArray(details) || details.length === 0) return;
+    if (!Array.isArray(details) || details.length === 0) return;
+    if (!edgeCacheStore() && !edgeKvStore()) return;
     const jobs = [];
     for (const anime of details) {
         if (!anime || typeof anime !== "object") continue;
+        // 只持久化带分集链接的完整详情；搜索摘要无 links，存了也无法按 ID 还原弹幕地址
+        if (!Array.isArray(anime.links) || anime.links.length === 0) continue;
         const ids = [anime.animeId, anime.bangumiId]
             .filter(v => v !== undefined && v !== null && String(v) !== "");
         for (const id of ids) {
-            jobs.push(edgePutJson("/anime/" + encodeURIComponent(String(id)), anime));
+            // 剧集详情进 KV（跨节点）+ Cache；KV 写入前比对链接指纹，避免重复写消耗免费额度
+            jobs.push((async () => {
+                const key = "/anime/" + encodeURIComponent(String(id));
+                const kv = edgeKvStore();
+                if (kv) {
+                    try {
+                        const existing = await kv.get(key, "json");
+                        const fingerprint = simpleHash(anime.links.map(l => String(l.id) + ":" + String(l.url)).join("|"));
+                        if (existing && existing._linksHash === fingerprint) {
+                            await edgePutJson(key, anime, EDGE_CACHE_TTL_SECONDS, false);
+                            return;
+                        }
+                        await edgePutJson(key, { ...anime, _linksHash: fingerprint }, EDGE_CACHE_TTL_SECONDS, true);
+                        return;
+                    } catch {}
+                }
+                await edgePutJson(key, anime, EDGE_CACHE_TTL_SECONDS, false);
+            })());
         }
-        for (const link of anime.links || []) {
+        for (const link of anime.links) {
             if (link && link.id !== undefined && link.id !== null && link.url) {
                 jobs.push(edgePutJson("/ep/" + encodeURIComponent(String(link.id)), {
                     url: link.url,
@@ -497,19 +512,41 @@ export async function persistDetailsToEdge(details) {
             }
         }
     }
-    const done = Promise.allSettled(jobs);
-    edgeWaitUntil(done);
-    await done;
+    await edgeWaitUntil(Promise.allSettled(jobs));
 }
 
 export async function loadAnimeFromEdge(id) {
     if (id === undefined || id === null || String(id) === "") return null;
-    return edgeGetJson("/anime/" + encodeURIComponent(String(id)));
+    const anime = await edgeGetJson("/anime/" + encodeURIComponent(String(id)));
+    if (!anime || !Array.isArray(anime.links) || anime.links.length === 0) return null;
+    return anime;
+}
+
+export async function loadCommentFromEdge(id) {
+    if (id === undefined || id === null || String(id) === "") return null;
+    return edgeGetJson("/comment/" + encodeURIComponent(String(id)));
 }
 
 export async function loadEpisodeFromEdge(id) {
     if (id === undefined || id === null || String(id) === "") return null;
-    return edgeGetJson("/ep/" + encodeURIComponent(String(id)));
+    const direct = await edgeGetJson("/ep/" + encodeURIComponent(String(id)));
+    if (direct && direct.url) return direct;
+    // 确定性 ID 反解：episodeId = animeId*10000 + 集序，跨节点靠 KV/Cache 中的剧集详情还原地址
+    const numId = Number(id);
+    if (Number.isSafeInteger(numId) && numId > 10000) {
+        const animeId = Math.floor(numId / 10000);
+        const index = numId % 10000;
+        if (animeId > 0 && index >= 1) {
+            const anime = await loadAnimeFromEdge(animeId);
+            if (anime) {
+                const link = anime.links.find(l => String(l.id) === String(id)) || anime.links[index - 1];
+                if (link && link.url) {
+                    return { url: link.url, title: link.title || "", animeTitle: anime.animeTitle || "" };
+                }
+            }
+        }
+    }
+    return null;
 }
 
 export function setSearchCache(keyword, results, detailsMap = null) {
@@ -627,19 +664,25 @@ export function addEpisode(url, title) {
     return allocateEpisode(url, title);
 }
 
-// 确定性剧集 ID：FNV-1a(url|title) 映射到 9 位正整数区间
-function deterministicEpisodeId(url, title) {
-    const text = String(url || "") + "|" + String(title || "");
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-        hash ^= text.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193) >>> 0;
+// 确定性剧集 ID：优先 animeId*10000+序号（可反解出 animeId 与集序），否则用 url+title 的 53 位稳定哈希。
+// 同一剧集在任何节点得到同一 ID，无状态运行时按 ID 查弹幕不再依赖单节点内存。
+function deterministicEpisodeId(url, title, animeId, index) {
+    if (Number.isSafeInteger(animeId) && animeId > 0 && Number.isSafeInteger(index) && index >= 0 && index < 10000) {
+        const id = animeId * 10000 + (index + 1);
+        if (Number.isSafeInteger(id)) return id;
     }
-    return 100000000 + (hash % 800000000);
+    const s = String(url) + "|" + String(title);
+    let h1 = 0x811c9dc5, h2 = 0x01000193;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ (c + i), 0x811c9dc5);
+    }
+    return (h1 >>> 0) * 2097152 + ((h2 >>> 0) % 2097152);
 }
 
 // 添加元素到 episodeIds：检查 url 是否存在，若不存在则以确定性 id 添加
-function allocateEpisode(url, title) {
+function allocateEpisode(url, title, animeId = null, index = -1) {
     // 检查是否已存在相同的 url 和 title
     const existingEpisode = globals.episodeIds.find(episode => episode.url === url && episode.title === title);
     if (existingEpisode) {
@@ -651,14 +694,10 @@ function allocateEpisode(url, title) {
         return existingEpisode; // 返回已存在的 episode
     }
 
-    // 无状态运行时（Workers）每个 isolate 的自增计数互不相同，同一集在不同
-    // 节点会拿到不同 ID，导致跨节点 comment/{id} 404。改为由 url+title
-    // 哈希派生的确定性 ID，任意节点对同一集给出同一 ID；哈希冲突时线性探测。
-    let nextId = deterministicEpisodeId(url, title);
-    while (globals.episodeIds.some(episode => episode.id === nextId && episode.url !== url)) {
-        nextId += 1;
-        if (!Number.isSafeInteger(nextId) || nextId >= Number.MAX_SAFE_INTEGER) throw new Error('剧集 ID 超出安全范围，请清理剧集缓存后重试');
-    }
+    let nextId = deterministicEpisodeId(url, title, animeId, index);
+    // 极小概率撞号（同 ID 不同 url）时顺延避让
+    for (let guard = 0; guard < 100 && globals.episodeIds.some(episode => episode.id === nextId && episode.url !== url); guard++) nextId += 1;
+    if (!Number.isSafeInteger(nextId) || nextId >= Number.MAX_SAFE_INTEGER) throw new Error('剧集 ID 超出安全范围，请清理剧集缓存后重试');
     globals.episodeNum = Math.max(globals.episodeNum, nextId);
     const newEpisode = { id: nextId, url: url, title: title };
 
@@ -780,9 +819,11 @@ export function addAnime(anime, detailStore = null) {
         previousEpisodeNum = globals.episodeNum; // 分配失败不能回退到既有引用上界以下。
         // 同步批次内部自增，避免每集重复扫描全部引用。
         const newLinks = [];
+        let linkIndex = -1;
         anime.links.forEach(link => {
             if (link.url) {
-                const episode = allocateEpisode(link.url, link.title);
+                linkIndex += 1;
+                const episode = allocateEpisode(link.url, link.title, anime.animeId, linkIndex);
                 if (episode) {
                     newLinks.push(episode); // 仅添加成功添加的 episode
                 }

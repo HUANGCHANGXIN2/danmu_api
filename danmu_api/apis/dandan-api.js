@@ -8,7 +8,7 @@ import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-u
 import {
     setCommentCache, addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
     getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
-    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge, persistDetailsToEdge
+    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge, persistDetailsToEdge, loadCommentFromEdge, edgePutJson
 } from "../utils/cache-util.js";
 import { resolveFavoriteForSearchKeyword, resolveFileFavorite, fileFavoriteKey } from "../utils/favorite-util.js";
 import { formatDanmuResponse, convertToDanmakuJson } from "../utils/danmu-util.js";
@@ -2376,7 +2376,10 @@ export async function fallbackMatchAniAndEp(searchData, req, season, episode, ye
     }
   }
 
-  for (const anime of [...sameSeasonAnimes, ...restAnimes]) {
+  // 请求了明确季号且结果中存在同季候选时，只在同季候选内兜底：同季详情暂时拉不到应返回未匹配待重试，
+  // 而不是拿其它季的同集号弹幕冒充（跨季连续编号由后面的 spillover 映射处理）
+  const fallbackPool = (season && season > 1 && sameSeasonAnimes.length > 0) ? sameSeasonAnimes : [...sameSeasonAnimes, ...restAnimes];
+  for (const anime of fallbackPool) {
     // 年份匹配优先（如果提供了年份）
     if (year && !matchYear(anime, year)) {
       log("info", `[system] [match] Fallback: Year mismatch: anime year ${extractYear(anime.animeTitle)} vs query year ${year}`);
@@ -2518,6 +2521,7 @@ function normalizeFileNameForMatch(name) {
     rest = rest.replace(seasonMatch[0], " ");
   }
   const episodeMatch = rest.match(/第\s*(\d{1,3})\s*[集话話期]/)
+    || rest.match(/Episode\s*(\d{1,3})/i)
     || rest.match(/\bEP?\s*(\d{1,3})\b/i);
   if (episodeMatch) {
     episode = parseInt(episodeMatch[1], 10);
@@ -3585,6 +3589,7 @@ export async function getBangumi(path, detailStore = null, source = null, prefer
   if (!anime) {
     // 无状态运行时回退：从边缘缓存恢复 search 时持久化的剧集详情
     anime = await loadAnimeFromEdge(idParam);
+    if (anime && (!Array.isArray(anime.links) || anime.links.length === 0)) anime = null;
   }
 
   phase('详情·剧集定位', {
@@ -3675,14 +3680,13 @@ function orderEpisodeAlternatives(episodes, platform, anime, numbers) {
 
 export function buildBangumiData(anime, idParam = "", preferredPlatform = null, seasonNumbers = null) {
   log("info", `[system] [bangumi] Fetched details for anime ID: ${idParam || anime.bangumiId}`);
-  // 详情已含全部集链接，顺手持久化 ID 映射，comment 链路跨节点不断
-  void persistDetailsToEdge([anime]).catch(() => {});
   const localSeason = anime.source === 'local' ? (extractSeasonNumberFromAnimeTitle(anime.animeTitle).season ?? 1) : 1;
 
   // 构建 episodes 列表
+  const animeLinks = Array.isArray(anime.links) ? anime.links : [];
   let episodesList = [];
-  for (let i = 0; i < anime.links.length; i++) {
-    const link = anime.links[i];
+  for (let i = 0; i < animeLinks.length; i++) {
+    const link = animeLinks[i];
     episodesList.push({
       seasonId: `season-${anime.animeId}`,
       episodeId: link.id,
@@ -3709,7 +3713,7 @@ export function buildBangumiData(anime, idParam = "", preferredPlatform = null, 
       sum: true,
     });
     episodesList = filteredEpisodes;
-    log("info", `[system] [getBangumi] Episode filter enabled. Filtered episodes: ${episodesList.length}/${anime.links.length}`);
+        log("info", `[system] [getBangumi] Episode filter enabled. Filtered episodes: ${episodesList.length}/${animeLinks.length}`);
 
     // 如果过滤后没有有效剧集，返回错误
     if (episodesList.length === 0) {
@@ -4087,6 +4091,21 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
   });
   markStepActive('弹幕·抓取与过滤');
 
+  // 边缘持久化命中：其他节点已抓取过该集弹幕，直接返回，避免重复抓取与冷节点失败
+  if (!segmentFlag) {
+    const edgeComment = await loadCommentFromEdge(commentId);
+    if (edgeComment && Array.isArray(edgeComment.comments) && edgeComment.comments.length > 0) {
+      const videoDuration = shouldAttachDuration ? await resolveMergedDuration(url) : null;
+      phase('弹幕·抓取与过滤', {
+        status: 'hit', reason: '边缘持久化弹幕命中，直接返回',
+        inputs: { commentId }, outputs: { count: edgeComment.comments.length },
+      });
+      return formatDanmuResponse(buildDanmuResponse(
+        { count: edgeComment.comments.length, comments: edgeComment.comments }, videoDuration
+      ), queryFormat);
+    }
+  }
+
   log("info", "[system] [LogVar-API] 开始从本地请求弹幕...", url);
   let danmus = [];
   const durationPromise = shouldAttachDuration ? resolveMergedDuration(url) : null;
@@ -4287,6 +4306,8 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     if (!Array.isArray(danmus)) danmus = [];
     if (danmus.length > 0) {
         setCommentCache(cacheKey, danmus);
+        // 同步持久化到边缘存储，供其他节点与 /dm 内部链路直接命中
+        void edgePutJson("/comment/" + encodeURIComponent(String(commentId)), { count: danmus.length, comments: danmus }).catch(() => {});
     }
   }
 
