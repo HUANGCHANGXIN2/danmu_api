@@ -5,6 +5,7 @@
 // 同一请求内完成也避免了 CF Workers 无状态部署下 episodeId 跨 isolate 丢失的问题。
 import { Envs } from '../configs/envs.js';
 import { jsonResponse } from '../utils/http-util.js';
+import { globals } from '../configs/globals.js';
 import { log } from '../utils/log-util.js';
 import { findUrlById, getCommentCache } from '../utils/cache-util.js';
 import { getComment, matchAnime } from './dandan-api.js';
@@ -103,9 +104,14 @@ async function getLocalDanmaku(url, clientIp, isRateLimited, dbg) {
     // 同处一个请求内会互相挤占额度导致后段抓取全失败。改为经 HTTP 自调用
     // match/comment 接口，使两段各占一个独立请求的额度，并顺带命中边缘缓存。
     const apiBase = url.origin + url.pathname.replace(/\/(?:api\/v2\/)?dm\/?$/, '');
+    // 自调用优先走 Service Binding（同 Worker 新请求，各自独立子请求额度）；
+    // 直接 fetch 自身 workers.dev 地址会被边缘以 404 拒绝。
+    const selfFetch = (globals._edgeEnv && globals._edgeEnv.SELF && typeof globals._edgeEnv.SELF.fetch === 'function')
+      ? (u, init) => globals._edgeEnv.SELF.fetch(u, init)
+      : fetch;
     let matchData = null;
     try {
-      const selfRes = await fetch(apiBase + '/api/v2/match', {
+      const selfRes = await selfFetch(apiBase + '/api/v2/match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fileName }),
@@ -142,7 +148,7 @@ async function getLocalDanmaku(url, clientIp, isRateLimited, dbg) {
 
       let data = null;
       try {
-        const selfRes = await fetch(`${apiBase}/api/v2/comment/${hit.episodeId}?format=json`, {
+        const selfRes = await selfFetch(`${apiBase}/api/v2/comment/${hit.episodeId}?format=json`, {
           signal: AbortSignal.timeout(60000),
         });
         if (selfRes.ok) data = await selfRes.json();
