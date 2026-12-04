@@ -2,7 +2,7 @@ import { Globals } from './configs/globals.js';
 import { jsonResponse } from './utils/http-util.js';
 import { log, formatLogMessage } from './utils/log-util.js'
 import { getFavoriteCachesFromRedis, judgeRedisValid, initializePersistentCaches } from "./utils/redis-util.js";
-import { cleanupExpiredIPs, findUrlById, getCommentCache, judgeLocalCacheValid } from "./utils/cache-util.js";
+import { cleanupExpiredIPs, findUrlById, getCommentCache, judgeLocalCacheValid, edgePutJson } from "./utils/cache-util.js";
 import { formatDanmuResponse } from "./utils/danmu-util.js";
 import AIClient from './utils/ai-util.js';
 import { getBangumi, getComment, getCommentByUrl, getSegmentComment, matchAnime, searchAnime, searchEpisodes } from "./apis/dandan-api.js";
@@ -926,13 +926,147 @@ function initTracePersistence() {
 
 initTracePersistence();
 
+
+// =====================
+// 边缘响应缓存与截止返回（Workers）
+// 弹弹play 协议客户端普遍带请求超时；冷抓多平台聚合可达数十秒。
+// 对 search/bangumi/comment/match/dm 做响应级边缘缓存（30 分钟），
+// 冷请求 20 秒截止先返回空结果、后台继续完成并写缓存，客户端重试即命中。
+// 仅缓存非空成功结果，避免把瞬时失败固化。
+// =====================
+const EDGE_RESPONSE_TTL = 1800;
+const EDGE_DEADLINE_MS = 20000;
+
+function normalizeEdgePath(pathname) {
+  const parts = pathname.split("/").filter(Boolean);
+  const roots = ["api", "dm", "danmaku"];
+  if (parts.length >= 2 && !roots.includes(parts[0]) && roots.includes(parts[1])) {
+    return "/" + parts.slice(1).join("/");
+  }
+  return "/" + parts.join("/");
+}
+
+function edgeCacheableKind(normPath, method) {
+  if (method === "POST" && normPath === "/api/v2/match") return "match";
+  if (method !== "GET") return null;
+  if (normPath === "/api/v2/search/anime" || normPath === "/api/v2/search/episodes") return "search";
+  if (normPath.startsWith("/api/v2/bangumi/")) return "bangumi";
+  if (normPath.startsWith("/api/v2/comment/")) return "comment";
+  if (normPath === "/dm") return "dm";
+  return null;
+}
+
+function edgeEmptyPayload(kind) {
+  const base = { errorCode: 0, success: true, errorMessage: "" };
+  if (kind === "match") return { ...base, isMatched: false, matches: [] };
+  if (kind === "search") return { ...base, animes: [] };
+  if (kind === "bangumi") return { ...base, bangumi: { episodes: [] } };
+  return { ...base, count: 0, comments: [] };
+}
+
+function edgePayloadUseful(kind, data) {
+  if (!data || data.success === false) return false;
+  if (kind === "match") return data.isMatched === true && Array.isArray(data.matches) && data.matches.length > 0;
+  if (kind === "search") return Array.isArray(data.animes) && data.animes.length > 0;
+  if (kind === "bangumi") return Array.isArray(data.bangumi?.episodes) && data.bangumi.episodes.length > 0;
+  return (typeof data.count === "number" && data.count > 0)
+    || (Array.isArray(data.comments) && data.comments.length > 0);
+}
+
+function edgeSimpleHash(text) {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i++) hash = ((hash << 5) + hash + text.charCodeAt(i)) >>> 0;
+  return hash.toString(36);
+}
+
+async function edgeStoreResponse(kind, cacheKey, response) {
+  try {
+    if (!response || response.status !== 200) return;
+    const text = await response.clone().text();
+    let data;
+    try { data = JSON.parse(text); } catch { return; }
+    if (!edgePayloadUseful(kind, data)) return;
+    const store = caches.default;
+    await store.put(cacheKey, new Response(text, {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${EDGE_RESPONSE_TTL}`,
+      },
+    }));
+    // 从 bangumi / search-episodes 响应再补一份 episodeId -> URL 映射，
+    // 与 setSearchCache 的详情持久化互为兜底
+    const episodeLists = [];
+    if (Array.isArray(data.bangumi?.episodes)) episodeLists.push(data.bangumi.episodes);
+    if (Array.isArray(data.animes)) {
+      for (const anime of data.animes) {
+        if (Array.isArray(anime?.episodes)) episodeLists.push(anime.episodes);
+      }
+    }
+    const jobs = [];
+    for (const episodes of episodeLists) {
+      for (const ep of episodes) {
+        if (ep && ep.episodeId !== undefined && ep.url) {
+          jobs.push(edgePutJson("/ep/" + encodeURIComponent(String(ep.episodeId)), {
+            url: ep.url,
+            title: ep.episodeTitle || "",
+            animeTitle: "",
+          }));
+        }
+      }
+    }
+    await Promise.allSettled(jobs);
+  } catch {}
+}
+
+async function edgeCachedFetch(request, ctx, runHandler) {
+  if (typeof caches === "undefined" || !caches.default) return runHandler();
+  const url = new URL(request.url);
+  const normPath = normalizeEdgePath(url.pathname);
+  const kind = edgeCacheableKind(normPath, request.method);
+  if (!kind) return runHandler();
+
+  let cacheKey;
+  if (kind === "match") {
+    let fileName = "";
+    try {
+      const body = await request.clone().json();
+      fileName = String(body?.fileName || "");
+    } catch {}
+    if (!fileName) return runHandler();
+    cacheKey = new Request("https://danmu-edge-cache.local/resp/match/" + edgeSimpleHash(fileName));
+  } else {
+    cacheKey = new Request("https://danmu-edge-cache.local/resp" + normPath + url.search);
+  }
+
+  try {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) return hit;
+  } catch {}
+
+  const handlerPromise = runHandler();
+  const deadline = new Promise(resolve => setTimeout(() => resolve(null), EDGE_DEADLINE_MS));
+  const winner = await Promise.race([handlerPromise, deadline]);
+  if (winner) {
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(edgeStoreResponse(kind, cacheKey, winner));
+    else void edgeStoreResponse(kind, cacheKey, winner);
+    return winner;
+  }
+  // 截止先返回空结果，后台继续完成并写缓存，客户端重试命中
+  const background = handlerPromise.then(res => edgeStoreResponse(kind, cacheKey, res)).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(background);
+  return new Response(JSON.stringify(edgeEmptyPayload(kind)), {
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 // --- Cloudflare Workers 入口 ---
 export default {
   async fetch(request, env, ctx) {
     // 获取客户端的真实 IP
     const clientIp = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
 
-    const response = await handleRequestWithTrace(request, env, detectDeployPlatform(env), clientIp, ctx);
+    const response = await edgeCachedFetch(request, ctx, () =>
+      handleRequestWithTrace(request, env, detectDeployPlatform(env), clientIp, ctx));
     // 边缘运行时在响应返回后延长生命周期，容纳可能在途的 Bangumi Data 后台静默下载
     extendBangumiDownloadLifecycle(ctx);
     return response;

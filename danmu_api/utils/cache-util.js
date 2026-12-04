@@ -391,6 +391,87 @@ export function removeRelatedSearchCaches(keyword, { matchOnly = false, searchTi
 }
 
 // 设置搜索缓存
+
+// =====================
+// 边缘持久化（Cache API）：无状态运行时（Workers）跨节点共享
+// 内存 Map 在 Workers 中按 isolate 隔离，search 写入的 ID 映射换个节点即丢失，
+// 导致 bangumi/{id}、comment/{episodeId} 按 ID 查询 404。把剧集详情与
+// episodeId -> 播放页 URL 映射同步写入 Cache API，查 ID 时回退读取，
+// 使弹弹play 协议的 search -> bangumi -> comment 链路在无状态运行时同样成立。
+// 非 Workers 环境（Node/EdgeOne 等无 caches API）自动跳过。
+// =====================
+const EDGE_CACHE_TTL_SECONDS = 1800;
+
+function edgeCacheStore() {
+    try {
+        return typeof caches !== "undefined" && caches && caches.default ? caches.default : null;
+    } catch {
+        return null;
+    }
+}
+
+function edgeCacheKey(path) {
+    return new Request("https://danmu-edge-cache.local" + path);
+}
+
+export async function edgePutJson(path, value, ttlSeconds = EDGE_CACHE_TTL_SECONDS) {
+    const store = edgeCacheStore();
+    if (!store || value === undefined || value === null) return;
+    try {
+        await store.put(edgeCacheKey(path), new Response(JSON.stringify(value), {
+            headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": `public, max-age=${ttlSeconds}`,
+            },
+        }));
+    } catch {}
+}
+
+export async function edgeGetJson(path) {
+    const store = edgeCacheStore();
+    if (!store) return null;
+    try {
+        const hit = await store.match(edgeCacheKey(path));
+        if (!hit) return null;
+        return await hit.json();
+    } catch {
+        return null;
+    }
+}
+
+export async function persistDetailsToEdge(details) {
+    if (!edgeCacheStore() || !Array.isArray(details) || details.length === 0) return;
+    const jobs = [];
+    for (const anime of details) {
+        if (!anime || typeof anime !== "object") continue;
+        const ids = [anime.animeId, anime.bangumiId]
+            .filter(v => v !== undefined && v !== null && String(v) !== "");
+        for (const id of ids) {
+            jobs.push(edgePutJson("/anime/" + encodeURIComponent(String(id)), anime));
+        }
+        for (const link of anime.links || []) {
+            if (link && link.id !== undefined && link.id !== null && link.url) {
+                jobs.push(edgePutJson("/ep/" + encodeURIComponent(String(link.id)), {
+                    url: link.url,
+                    title: link.title || "",
+                    animeTitle: anime.animeTitle || "",
+                }));
+            }
+        }
+    }
+    await Promise.allSettled(jobs);
+}
+
+export async function loadAnimeFromEdge(id) {
+    if (id === undefined || id === null || String(id) === "") return null;
+    return edgeGetJson("/anime/" + encodeURIComponent(String(id)));
+}
+
+export async function loadEpisodeFromEdge(id) {
+    if (id === undefined || id === null || String(id) === "") return null;
+    return edgeGetJson("/ep/" + encodeURIComponent(String(id)));
+}
+
 export function setSearchCache(keyword, results, detailsMap = null) {
     const details = collectUniqueAnimeDetails(detailsMap);
 
@@ -402,6 +483,8 @@ export function setSearchCache(keyword, results, detailsMap = null) {
         details: details,
         timestamp: Date.now()
     });
+    // 同步持久化到边缘缓存，供无状态运行时跨节点按 ID 回退查询
+    void persistDetailsToEdge(details).catch(() => {});
 
     // TTL 清理后仍未降回上限，则按插入顺序移除最早条目作为安全兜底
     if (globals.searchCache.size > 500) {

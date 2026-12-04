@@ -8,7 +8,7 @@ import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-u
 import {
     setCommentCache, addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
     getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
-    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError
+    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge
 } from "../utils/cache-util.js";
 import { resolveFavoriteForSearchKeyword, resolveFileFavorite, fileFavoriteKey } from "../utils/favorite-util.js";
 import { formatDanmuResponse, convertToDanmakuJson } from "../utils/danmu-util.js";
@@ -2486,7 +2486,50 @@ function cleanSeriesFileTitle(title, year) {
   return base || title;
 }
 
+// 弹弹play 协议兼容：客户端 fileName 形态多样（媒体库 SxxExx、中文第X季/第Y集、
+// EP/E、Season X 等），服务端负责解析。原解析只认 SxxExx，中文季集形态下
+// season/episode 为空且标题带整串季集词去搜索，匹配必然失败。
+// 这里先把主流形态归一为 SxxExx，再走原有解析与选季逻辑。
+function parseChineseSeasonNumber(text) {
+  const digits = { "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10 };
+  const raw = String(text || "").trim();
+  if (/^\d+$/.test(raw)) return parseInt(raw, 10);
+  if (digits[raw] !== undefined) return digits[raw];
+  let total = 0, current = 0;
+  for (const ch of raw) {
+    const value = digits[ch];
+    if (value === undefined) return null;
+    if (value === 10) { total += (current || 1) * 10; current = 0; }
+    else current = value;
+  }
+  const result = total + current;
+  return result > 0 ? result : null;
+}
+
+function normalizeFileNameForMatch(name) {
+  const raw = String(name || "");
+  if (/S\d+E\d+/i.test(raw)) return raw;
+  let season = null, episode = null, rest = raw;
+  const seasonMatch = rest.match(/第\s*([0-9一二三四五六七八九十]{1,3})\s*[季部]/)
+    || rest.match(/[Ss]eason\s*(\d{1,2})/)
+    || rest.match(/\bS(\d{1,2})\b/);
+  if (seasonMatch) {
+    season = parseChineseSeasonNumber(seasonMatch[1]);
+    rest = rest.replace(seasonMatch[0], " ");
+  }
+  const episodeMatch = rest.match(/第\s*(\d{1,3})\s*[集话話期]/)
+    || rest.match(/\bEP?\s*(\d{1,3})\b/i);
+  if (episodeMatch) {
+    episode = parseInt(episodeMatch[1], 10);
+    rest = rest.replace(episodeMatch[0], " ");
+  }
+  if (season === null && episode === null) return raw;
+  const title = rest.replace(/\s+/g, " ").replace(/[\s._\-–—·:：]+$/, "").trim() || raw;
+  return `${title} S${String(season || 1).padStart(2, "0")}E${String(episode || 1).padStart(2, "0")}`;
+}
+
 export async function extractTitleSeasonEpisode(cleanFileName) {
+  cleanFileName = normalizeFileNameForMatch(cleanFileName);
   const regex = /^(.+?)[.\s]+S(\d+)E(\d+)/i;
   const match = cleanFileName.match(regex);
 
@@ -2510,6 +2553,12 @@ export async function extractTitleSeasonEpisode(cleanFileName) {
     // 1. 优先保留最干净、最像剧名的那一段（通常是开头）
     // 2. 支持：纯中文、纯英文、中英混排、带年份的、中文+单个字母（如亲爱的X）
     // 3. 自动去掉后面的年份、技术参数等垃圾
+
+    // 中英混排标题（如 Re：从零开始的异世界生活）：含中文时先去掉开头的拉丁标签段，
+    // 避免英文分支把剧名截成标签本身
+    if (/[\u4e00-\u9fa5]/.test(title)) {
+      title = title.replace(/^[A-Za-z0-9\s.·:：\-–—]+(?=[\u4e00-\u9fa5])/, "").trim() || title;
+    }
 
     // 情况1：开头是中文（最常见的中文字幕组文件名）
     const chineseStart = title.match(/^[\u4e00-\u9fa5·]+[^.\r\n]*/); // 允许中文后面紧跟非.符号，如 亲爱的X、宇宙Marry Me?
@@ -3530,9 +3579,13 @@ export async function getBangumi(path, detailStore = null, source = null, prefer
   const phase = createPhaseTimer();
   markStepActive('详情·剧集定位');
   const idParam = path.split("/").pop();
-  const anime =
+  let anime =
     resolveAnimeByIdFromDetailStore(idParam, detailStore, source) ||
     resolveAnimeById(idParam);
+  if (!anime) {
+    // 无状态运行时回退：从边缘缓存恢复 search 时持久化的剧集详情
+    anime = await loadAnimeFromEdge(idParam);
+  }
 
   phase('详情·剧集定位', {
     status: anime ? 'ok' : 'empty',
@@ -3925,6 +3978,16 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
   let url = findUrlById(commentId);
   let title = findTitleById(commentId);
   let plat = title ? extractEpisodeTitle(title) : null;
+  if (!url) {
+    // 无状态运行时回退：从边缘缓存恢复 episodeId -> 播放页 URL 映射
+    const edgeEpisode = await loadEpisodeFromEdge(commentId);
+    if (edgeEpisode?.url) {
+      url = edgeEpisode.url;
+      title = title || edgeEpisode.title || null;
+      animeTitle = animeTitle || edgeEpisode.animeTitle || null;
+      plat = title ? extractEpisodeTitle(title) : plat;
+    }
+  }
   if (url?.startsWith('local:')) {
     phase('弹幕·资源定位', {
       status: 'ok', reason: '弹幕库 ID 指向本地资源，转由本地弹幕流程处理',
