@@ -101,20 +101,25 @@ async function getLocalDanmaku(url, clientIp, isRateLimited) {
     });
     const matchRes = await matchAnime(url, matchReq, clientIp);
     const matchData = await matchRes.json();
-    const hit = matchData && matchData.isMatched && Array.isArray(matchData.matches) ? matchData.matches[0] : null;
-    if (!hit || hit.episodeId == null) {
+    const hits = matchData && matchData.isMatched && Array.isArray(matchData.matches)
+      ? matchData.matches.filter(m => m && m.episodeId != null).slice(0, 3) : [];
+    if (!hits.length) {
       log('info', `[system] [tvbox-dm] no match for ${fileName}`);
       return null;
     }
 
-    const videoUrl = findUrlById(Number(hit.episodeId));
-    const cached = videoUrl ? getCommentCache(videoUrl) !== null : false;
-    if (!cached && isRateLimited && isRateLimited(clientIp)) return null;
+    // 逐个候选尝试取弹幕：不同来源的抓取成功率在边缘节点上差异明显，首选为空时换下一个
+    for (const hit of hits) {
+      const videoUrl = findUrlById(Number(hit.episodeId));
+      const cached = videoUrl ? getCommentCache(videoUrl) !== null : false;
+      if (!cached && isRateLimited && isRateLimited(clientIp)) return null;
 
-    const commentRes = await getComment(`/api/v2/comment/${hit.episodeId}`, 'json', false, clientIp);
-    const data = await commentRes.json();
-    log('info', `[system] [tvbox-dm] ${fileName} -> ${hit.animeTitle} / ${hit.episodeTitle}: ${data?.count ?? 0}`);
-    return data && Array.isArray(data.comments) && data.comments.length ? data : null;
+      const commentRes = await getComment(`/api/v2/comment/${hit.episodeId}`, 'json', false, clientIp);
+      const data = await commentRes.json();
+      log('info', `[system] [tvbox-dm] ${fileName} -> ${hit.animeTitle} / ${hit.episodeTitle}: ${data?.count ?? 0}`);
+      if (data && Array.isArray(data.comments) && data.comments.length) return data;
+    }
+    return null;
   } catch (e) {
     log('error', `[system] [tvbox-dm] failed for ${fileName}: ${e && e.message}`);
     return null;
