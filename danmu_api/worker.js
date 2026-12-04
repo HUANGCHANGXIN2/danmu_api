@@ -173,6 +173,13 @@ async function handleRequest(req, env, deployPlatform, clientIp) {
       }
       const payload = { action: "fallback", episode_id: episodeId };
       if (Number.isSafeInteger(sourceId) && sourceId > 0) payload.source_id = sourceId;
+      // 已签发的播放地址短期缓存：同集重复播放直接命中，省去上游往返（地址本身有效期远长于缓存期）
+      const cacheKey = new Request(`https://relay-cache.internal/xifan/${episodeId}/${payload.source_id || 0}`);
+      const edgeCache = (typeof caches !== "undefined" && caches.default) ? caches.default : null;
+      if (edgeCache) {
+        const hit = await edgeCache.match(cacheKey).catch(() => null);
+        if (hit) return hit;
+      }
       const upstream = await fetch("https://api.xifanacg.com/functions/v1/issue-web-playback", {
         method: "POST",
         headers: {
@@ -186,7 +193,11 @@ async function handleRequest(req, env, deployPlatform, clientIp) {
         body: JSON.stringify(payload),
       });
       const text = await upstream.text();
-      return new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json" } });
+      const resp = new Response(text, { status: upstream.status, headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=600" } });
+      if (edgeCache && upstream.ok) {
+        try { await edgeCache.put(cacheKey, resp.clone()); } catch (e) {}
+      }
+      return resp;
     } catch (e) {
       return jsonResponse({ ok: false, error: "relay_failed" }, 502);
     }
