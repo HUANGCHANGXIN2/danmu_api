@@ -1062,11 +1062,10 @@ async function edgeCachedFetch(request, ctx, runHandler) {
 // --- Cloudflare Workers 入口 ---
 export default {
   async fetch(request, env, ctx) {
-    // 供边缘持久化层注册 waitUntil 与读取 KV 绑定
-    Globals._edgeCtx = ctx;
-    Globals._edgeEnv = env;
     // 获取客户端的真实 IP
     const clientIp = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
+    // 供边缘持久化层注册 waitUntil 与读取 KV 绑定
+    try { Globals._edgeCtx = ctx; Globals._edgeEnv = env; } catch {}
 
     const response = await edgeCachedFetch(request, ctx, () =>
       handleRequestWithTrace(request, env, detectDeployPlatform(env), clientIp, ctx));

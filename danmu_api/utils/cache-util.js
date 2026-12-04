@@ -522,11 +522,6 @@ export async function loadAnimeFromEdge(id) {
     return anime;
 }
 
-export async function loadCommentFromEdge(id) {
-    if (id === undefined || id === null || String(id) === "") return null;
-    return edgeGetJson("/comment/" + encodeURIComponent(String(id)));
-}
-
 export async function loadEpisodeFromEdge(id) {
     if (id === undefined || id === null || String(id) === "") return null;
     const direct = await edgeGetJson("/ep/" + encodeURIComponent(String(id)));

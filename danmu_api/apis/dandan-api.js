@@ -8,7 +8,7 @@ import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-u
 import {
     setCommentCache, addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
     getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
-    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge, persistDetailsToEdge, loadCommentFromEdge, edgePutJson
+    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError, loadAnimeFromEdge, loadEpisodeFromEdge
 } from "../utils/cache-util.js";
 import { resolveFavoriteForSearchKeyword, resolveFileFavorite, fileFavoriteKey } from "../utils/favorite-util.js";
 import { formatDanmuResponse, convertToDanmakuJson } from "../utils/danmu-util.js";
@@ -4091,21 +4091,6 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
   });
   markStepActive('弹幕·抓取与过滤');
 
-  // 边缘持久化命中：其他节点已抓取过该集弹幕，直接返回，避免重复抓取与冷节点失败
-  if (!segmentFlag) {
-    const edgeComment = await loadCommentFromEdge(commentId);
-    if (edgeComment && Array.isArray(edgeComment.comments) && edgeComment.comments.length > 0) {
-      const videoDuration = shouldAttachDuration ? await resolveMergedDuration(url) : null;
-      phase('弹幕·抓取与过滤', {
-        status: 'hit', reason: '边缘持久化弹幕命中，直接返回',
-        inputs: { commentId }, outputs: { count: edgeComment.comments.length },
-      });
-      return formatDanmuResponse(buildDanmuResponse(
-        { count: edgeComment.comments.length, comments: edgeComment.comments }, videoDuration
-      ), queryFormat);
-    }
-  }
-
   log("info", "[system] [LogVar-API] 开始从本地请求弹幕...", url);
   let danmus = [];
   const durationPromise = shouldAttachDuration ? resolveMergedDuration(url) : null;
@@ -4306,8 +4291,6 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     if (!Array.isArray(danmus)) danmus = [];
     if (danmus.length > 0) {
         setCommentCache(cacheKey, danmus);
-        // 同步持久化到边缘存储，供其他节点与 /dm 内部链路直接命中
-        void edgePutJson("/comment/" + encodeURIComponent(String(commentId)), { count: danmus.length, comments: danmus }).catch(() => {});
     }
   }
 
