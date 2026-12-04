@@ -987,10 +987,12 @@ async function edgeStoreResponse(kind, cacheKey, response) {
     try { data = JSON.parse(text); } catch { return; }
     if (!edgePayloadUseful(kind, data)) return;
     const store = caches.default;
+    // 搜索结果可能因某源暂时超时而不完整，短 TTL 让缺源结果尽快过期重试；其余结果保持长缓存
+    const ttl = kind === "search" ? 300 : EDGE_RESPONSE_TTL;
     await store.put(cacheKey, new Response(text, {
       headers: {
         "Content-Type": "application/json",
-        "Cache-Control": `public, max-age=${EDGE_RESPONSE_TTL}`,
+        "Cache-Control": `public, max-age=${ttl}`,
       },
     }));
     // 从 bangumi / search-episodes 响应再补一份 episodeId -> URL 映射，
@@ -1033,9 +1035,9 @@ async function edgeCachedFetch(request, ctx, runHandler) {
       fileName = String(body?.fileName || "");
     } catch {}
     if (!fileName) return runHandler();
-    cacheKey = new Request("https://danmu-edge-cache.local/resp2/match/" + edgeSimpleHash(fileName));
+    cacheKey = new Request("https://danmu-edge-cache.local/resp3/match/" + edgeSimpleHash(fileName));
   } else {
-    cacheKey = new Request("https://danmu-edge-cache.local/resp2" + normPath + url.search);
+    cacheKey = new Request("https://danmu-edge-cache.local/resp3" + normPath + url.search);
   }
 
   try {
