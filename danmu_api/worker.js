@@ -1069,6 +1069,32 @@ export default {
     // 供边缘持久化层注册 waitUntil 与读取 KV 绑定
     try { Globals._edgeCtx = ctx; Globals._edgeEnv = env; } catch {}
 
+    // 临时诊断：按 ID 自愈链路追踪（验证后移除）
+    if (new URL(request.url).pathname.endsWith("/__healtest")) {
+      const out = {};
+      try {
+        const { getSourceByKey } = await import("./sources/registry.js");
+        const { httpGet } = await import("./utils/http-util.js");
+        const src = getSourceByKey('dandan');
+        out.hasDandan = !!src;
+        const resp = await httpGet("https://api.danmaku.weeblify.app/ddp/v1?path=/v2/bangumi/11370", {
+          headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
+          retries: 1, timeout: 15000,
+        });
+        out.mirrorKeys = resp ? Object.keys(resp) : null;
+        out.bgTitle = resp?.data?.bangumi?.animeTitle || null;
+        out.bgEps = resp?.data?.bangumi?.episodes?.length || 0;
+        if (src && resp?.data?.bangumi) {
+          const cur = [];
+          const bg = resp.data.bangumi;
+          await src.handleAnimes([{ animeId: 11370, animeTitle: bg.animeTitle, imageUrl: bg.imageUrl || "", rating: bg.rating || 0, typeDescription: bg.typeDescription || "", startDate: bg.startDate || "" }], bg.animeTitle, cur, null, null);
+          out.curCount = cur.length;
+          out.curTitle = cur[0]?.animeTitle || null;
+        }
+      } catch (e) { out.err = String(e && e.stack || e).slice(0, 500); }
+      return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
+    }
+
     const response = await edgeCachedFetch(request, ctx, () =>
       handleRequestWithTrace(request, env, detectDeployPlatform(env), clientIp, ctx));
     // 边缘运行时在响应返回后延长生命周期，容纳可能在途的 Bangumi Data 后台静默下载
