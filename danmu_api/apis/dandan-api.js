@@ -3579,6 +3579,60 @@ export async function searchEpisodes(url) {
 }
 
 // Extracted function for GET /api/v2/bangumi/:animeId
+// 无状态自愈：按 animeId 向支持按 ID 取详情的源（dandan 镜像 / renren）实时拉取剧集详情，
+// 经各源 handleAnimes 标准流程入缓存（确定性 episodeId 与搜索时一致），使 bangumi/comment 在
+// 边缘缓存与 KV 均未命中时也能按 ID 还原，不依赖此前搜索落在同一节点。
+async function fetchAnimeDetailById(animeId) {
+  const idNum = Number(animeId);
+  if (!Number.isSafeInteger(idNum) || idNum <= 0) return null;
+  try {
+    const src = getSourceByKey('dandan');
+    const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/bangumi/${idNum}`, {
+      headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
+      retries: 1,
+      timeout: 15000,
+    });
+    const bg = resp?.data?.bangumi;
+    if (bg && Number(bg.animeId) === idNum && Array.isArray(bg.episodes) && bg.episodes.length > 0) {
+      const cur = [];
+      await src.handleAnimes([{
+        animeId: idNum,
+        animeTitle: bg.animeTitle,
+        imageUrl: bg.imageUrl || "",
+        rating: bg.rating || 0,
+        typeDescription: bg.typeDescription || "",
+        startDate: bg.startDate || "",
+      }], bg.animeTitle, cur, null, null);
+      const found = resolveAnimeById(idNum) || cur.find(a => Number(a.animeId) === idNum) || null;
+      if (found) {
+        void persistAnimeToKv(found).catch(() => {});
+        return found;
+      }
+    }
+  } catch {}
+  try {
+    const src = getSourceByKey('renren');
+    const detail = await src.getDetail(String(idNum), "", {});
+    const title = detail?.dramaInfo?.title || detail?.dramaInfo?.name || detail?.dramaInfo?.enName;
+    if (detail && Array.isArray(detail.episodeList) && detail.episodeList.length > 0 && title) {
+      const cur = [];
+      await src.handleAnimes([{
+        mediaId: idNum,
+        title,
+        aliases: [],
+        year: detail.dramaInfo.year || "",
+        imageUrl: detail.dramaInfo.cover || "",
+      }], title, cur, null, null);
+      const found = resolveAnimeById(idNum) || cur.find(a => Number(a.animeId) === idNum) || null;
+      if (found) {
+        void persistAnimeToKv(found).catch(() => {});
+        return found;
+      }
+    }
+  } catch {}
+  return null;
+}
+
 export async function getBangumi(path, detailStore = null, source = null, preference) {
   const phase = createPhaseTimer();
   markStepActive('详情·剧集定位');
@@ -3590,6 +3644,10 @@ export async function getBangumi(path, detailStore = null, source = null, prefer
     // 无状态运行时回退：从边缘缓存恢复 search 时持久化的剧集详情
     anime = await loadAnimeFromEdge(idParam);
     if (anime && (!Array.isArray(anime.links) || anime.links.length === 0)) anime = null;
+  }
+  if (!anime) {
+    // 边缘缓存也未命中时按 ID 向源实时拉取详情自愈
+    anime = await fetchAnimeDetailById(idParam);
   }
 
   phase('详情·剧集定位', {
@@ -3994,6 +4052,19 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
       title = title || edgeEpisode.title || null;
       animeTitle = animeTitle || edgeEpisode.animeTitle || null;
       plat = title ? extractEpisodeTitle(title) : plat;
+    }
+  }
+  if (!url) {
+    // 确定性 episodeId 可反解 animeId：按 ID 向源实时拉取详情自愈后再定位
+    const numericId = Number(commentId);
+    if (Number.isSafeInteger(numericId) && numericId >= 10000) {
+      const healed = await fetchAnimeDetailById(Math.floor(numericId / 10000));
+      if (healed) {
+        url = findUrlById(commentId);
+        title = title || findTitleById(commentId);
+        animeTitle = animeTitle || healed.animeTitle || null;
+        plat = title ? extractEpisodeTitle(title) : plat;
+      }
     }
   }
   if (url?.startsWith('local:')) {
