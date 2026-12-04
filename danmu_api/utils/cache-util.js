@@ -485,7 +485,7 @@ export async function persistDetailsToEdge(details) {
         for (const id of ids) {
             // 剧集详情进 KV（跨节点）+ Cache；KV 写入前比对链接指纹，避免重复写消耗免费额度
             jobs.push((async () => {
-                const key = "/anime/" + encodeURIComponent(String(id));
+                const key = "/anime2/" + encodeURIComponent(String(id));
                 const kv = edgeKvStore();
                 if (kv) {
                     try {
@@ -517,9 +517,18 @@ export async function persistDetailsToEdge(details) {
 
 export async function loadAnimeFromEdge(id) {
     if (id === undefined || id === null || String(id) === "") return null;
-    const anime = await edgeGetJson("/anime/" + encodeURIComponent(String(id)));
-    if (!anime || !Array.isArray(anime.links) || anime.links.length === 0) return null;
-    return anime;
+    const key = "/anime2/" + encodeURIComponent(String(id));
+    const anime = await edgeGetJson(key);
+    if (anime && Array.isArray(anime.links) && anime.links.length > 0) return anime;
+    // Cache 命中但内容不完整（旧版本写入的无链接摘要）时不要直接放弃，绕过 Cache 再查 KV
+    const kv = edgeKvStore();
+    if (kv) {
+        try {
+            const fromKv = await kv.get(key, "json");
+            if (fromKv && Array.isArray(fromKv.links) && fromKv.links.length > 0) return fromKv;
+        } catch {}
+    }
+    return null;
 }
 
 export async function loadCommentFromEdge(id) {
