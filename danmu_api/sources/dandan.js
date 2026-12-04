@@ -950,19 +950,20 @@ async function getRelatedDanmuViaNipaplay(links, coveredSources) {
 
 // 请求弹弹play原生弹幕：未配置弹弹play账号或 NipaPlay 中转弹弹play服务端不可用时使用；失败时返回空数组以免阻断后续流程。
 async function fetchDandanComments(id) {
-  try {
-    // 经 danmaku-anywhere 镜像弹弹play服务端获取弹弹play原生弹幕
-    const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=%2Fv2%2Fcomment%2F${id}%3Ffrom%3D0%26withRelated%3Dtrue%26chConvert%3D0`, {
-      headers: {
-        "Content-Type": "application/json",
-        "User-Agent": DandanUserAgent,
-      },
-      retries: 1,
-    });
-    if (resp && resp.data && resp.data.comments) return resp.data.comments;
-    return [];
-  } catch (e) {
-    log("error", `[dandan] dandan base comments error: ${e.message}`);
-    return [];
+  // 经 danmaku-anywhere 镜像弹弹play服务端获取弹弹play原生弹幕；镜像偶发返回空结果时重试一次
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=%2Fv2%2Fcomment%2F${id}%3Ffrom%3D0%26withRelated%3Dtrue%26chConvert%3D0`, {
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": DandanUserAgent,
+        },
+        retries: 1,
+      });
+      if (resp && resp.data && Array.isArray(resp.data.comments) && resp.data.comments.length > 0) return resp.data.comments;
+    } catch (e) {
+      log("error", `[dandan] dandan base comments error: ${e.message}`);
+    }
   }
+  return [];
 }
