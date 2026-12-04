@@ -1046,7 +1046,9 @@ async function edgeCachedFetch(request, ctx, runHandler) {
   } catch {}
 
   const handlerPromise = runHandler();
-  const deadline = new Promise(resolve => setTimeout(() => resolve(null), EDGE_DEADLINE_MS));
+  // 搜索/匹配类请求截止更短：先返回（空）结果避免播放器端超时，后台完成后再写缓存供重试命中
+  const deadlineMs = (kind === "search" || kind === "match") ? 12000 : EDGE_DEADLINE_MS;
+  const deadline = new Promise(resolve => setTimeout(() => resolve(null), deadlineMs));
   const winner = await Promise.race([handlerPromise, deadline]);
   if (winner) {
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(edgeStoreResponse(kind, cacheKey, winner));

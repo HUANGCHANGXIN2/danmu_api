@@ -1060,8 +1060,22 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
       return task;
     });
 
-    // 并发执行所有逐源管道，每个管道内部 search 完成后立即衔接 handleAnimes
-    const pipelineResults = await Promise.allSettled(pipelineTasks.map(task => task.promise));
+    // 并发执行所有逐源管道，每个管道内部 search 完成后立即衔接 handleAnimes；
+    // 单源设 11 秒截止：慢源超时按空结果处理，避免拖住整体搜索导致播放器端请求超时
+    const SOURCE_PIPELINE_DEADLINE_MS = 11000;
+    const pipelineResults = await Promise.allSettled(pipelineTasks.map(task =>
+      Promise.race([
+        task.promise,
+        new Promise(resolve => setTimeout(() => resolve('__source_timeout__'), SOURCE_PIPELINE_DEADLINE_MS)),
+      ]).then(value => {
+        if (value === '__source_timeout__') {
+          log("warn", `[system] [searchAnime] 源 ${task.key} 超过 ${SOURCE_PIPELINE_DEADLINE_MS}ms 未完成，本轮按空结果处理`);
+          task.animes.length = 0;
+          task.detailStore.clear();
+        }
+        return value;
+      })
+    ));
 
     // 按SOURCE_ORDER顺序合并各管道的独立结果到目标容器
     // 先处理的源数据优先保留（animeId去重、detailStore键去重）
